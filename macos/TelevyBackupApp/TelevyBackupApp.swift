@@ -1527,6 +1527,12 @@ final class AppModel {
             .path
     }
 
+    private func stagedSnapshotAccessAgentPlistURL() -> URL {
+        effectiveDataDirURL()
+            .appendingPathComponent("snapshot-access", isDirectory: true)
+            .appendingPathComponent("com.ivan.televybackup.snapshot-access.plist")
+    }
+
     private var embeddedSnapshotAccessLaunchdService: String {
         "gui/\(getuid())/com.ivan.televybackup.snapshot-access"
     }
@@ -1538,8 +1544,8 @@ final class AppModel {
     }
 
     private func registerEmbeddedSnapshotAccessAgent(completion: @escaping (Bool, String?) -> Void) {
-        let plistPath = embeddedSnapshotAccessAgentPlistPath()
-        guard FileManager.default.fileExists(atPath: plistPath),
+        let bundlePlist = URL(fileURLWithPath: embeddedSnapshotAccessAgentPlistPath())
+        guard FileManager.default.fileExists(atPath: bundlePlist.path),
               let executable = embeddedSnapshotAccessExecutablePath(), let cli = cliPath() else {
             completion(false, "Embedded Snapshot Access LaunchAgent is unavailable")
             return
@@ -1547,12 +1553,14 @@ final class AppModel {
         let config = effectiveConfigDirURL().path
         let data = effectiveDataDirURL().path
         let appPath = embeddedSnapshotAccessAppPath()
+        let plistPath = stagedSnapshotAccessAgentPlistURL()
         DispatchQueue.global(qos: .userInitiated).async {
             do {
+                try SnapshotAccessLaunchAgent.stagePlist(source: bundlePlist, destination: plistPath)
                 try SnapshotAccessLaunchAgent.register(
                     service: self.embeddedSnapshotAccessLaunchdService,
                     domain: "gui/\(getuid())",
-                    plistPath: plistPath,
+                    plistPath: plistPath.path,
                     executablePath: executable,
                     run: { args in
                         let result = self.runCommandCapture(exe: "/bin/launchctl", args: args, timeoutSeconds: 5)
@@ -1595,10 +1603,8 @@ final class AppModel {
             args: ["bootout", embeddedSnapshotAccessLaunchdService],
             timeoutSeconds: 5
         )
-        if result.status == 0 {
-            return nil
-        }
-        if launchctlFailureIndicatesMissingService(result) {
+        if result.status == 0 || launchctlFailureIndicatesMissingService(result) {
+            try? FileManager.default.removeItem(at: stagedSnapshotAccessAgentPlistURL())
             return nil
         }
         return launchctlFailure(result)
