@@ -97,6 +97,59 @@ if printf '%s\n' "$daemon_start_source" | search_stdin 'requiresSnapshotAccessRe
   exit 1
 fi
 
+# Opening the status popover must never wait on daemon startup or IPC readiness. The daemon start
+# CLI polls up to 5s and the GUI readiness probe spins up to 2s, so a click that ran them
+# synchronously delayed the popover by seconds whenever the daemon control plane was busy.
+popover_open_source="$(sed -n '/private func showPopover/,/private func closePopover/p' "$root_dir/macos/TelevyBackupApp/TelevyBackupApp.swift")"
+if printf '%s\n' "$popover_open_source" | search_stdin 'ensureDaemonRunning|ensureStatusStreamRunning|waitForDaemonIpcReady|runCommandCapture|cliPath\('; then
+  echo "showPopover must not block on daemon runtime recovery" >&2
+  exit 1
+fi
+if ! printf '%s\n' "$popover_open_source" | search_stdin_quiet 'recoverRuntimeFromPopover'; then
+  echo "showPopover must delegate daemon recovery to recoverRuntimeFromPopover" >&2
+  exit 1
+fi
+
+popover_content_source="$(sed -n '/struct OverviewView: View/,/private func networkSection/p' "$root_dir/macos/TelevyBackupApp/TelevyBackupApp.swift")"
+if printf '%s\n' "$popover_content_source" | search_stdin 'ensureDaemonRunning|ensureStatusStreamRunning'; then
+  echo "OverviewView.onAppear must not block on daemon runtime recovery" >&2
+  exit 1
+fi
+if ! printf '%s\n' "$popover_content_source" | search_stdin_quiet 'recoverRuntimeFromPopover'; then
+  echo "OverviewView.onAppear must delegate daemon recovery to recoverRuntimeFromPopover" >&2
+  exit 1
+fi
+
+# The blocking daemon phase must live on the serial recovery queue, never on the caller's thread.
+runtime_recovery_source="$(sed -n '/func recoverRuntimeFromPopover/,/^    }$/p' "$root_dir/macos/TelevyBackupApp/TelevyBackupApp.swift")"
+if ! printf '%s\n' "$runtime_recovery_source" | search_stdin_quiet 'runtimeRecoveryQueue\.async'; then
+  echo "recoverRuntimeFromPopover must run daemon recovery on the runtime recovery queue" >&2
+  exit 1
+fi
+if printf '%s\n' "$runtime_recovery_source" | search_stdin 'DispatchQueue\.main\.sync|Thread\.sleep|waitForDaemonIpcReady'; then
+  echo "recoverRuntimeFromPopover must not wait on daemon readiness inline" >&2
+  exit 1
+fi
+
+# The daemon IPC retry loop used to run the blocking daemon start on the main thread, freezing the
+# menu bar for seconds per attempt during an outage.
+daemon_retry_source="$(sed -n '/private func scheduleDaemonIpcRetry/,/private func runAfterDaemonReady/p' "$root_dir/macos/TelevyBackupApp/TelevyBackupApp.swift")"
+if printf '%s\n' "$daemon_retry_source" | search_stdin 'main\.asyncAfter\(deadline: \.now\(\) \+ 3\.2, execute: work\)'; then
+  echo "scheduleDaemonIpcRetry must not run daemon start on the main thread" >&2
+  exit 1
+fi
+if ! printf '%s\n' "$daemon_retry_source" | search_stdin_quiet 'runtimeRecoveryQueue\.async\(execute: work\)'; then
+  echo "scheduleDaemonIpcRetry must run daemon start on the runtime recovery queue" >&2
+  exit 1
+fi
+# The delay hop only schedules the work item; the blocking start must stay inside it, so nothing
+# after the timer line may call ensureDaemonRunning directly (e.g. a trailing-closure rewrite).
+daemon_retry_tail="$(printf '%s\n' "$daemon_retry_source" | awk '/asyncAfter\(deadline: \.now\(\) \+ 3\.2\)/{found=1} found')"
+if printf '%s\n' "$daemon_retry_tail" | search_stdin 'ensureDaemonRunning'; then
+  echo "scheduleDaemonIpcRetry must not run daemon start inline after the retry delay" >&2
+  exit 1
+fi
+
 # CLI daemon stop owns product-managed LaunchAgent teardown. The GUI's follow-up bootout must be
 # idempotent when the CLI already unloaded that service, otherwise complete exit re-enables it.
 shutdown_source="$(sed -n '/func stopRuntimeResources(fullyStopDaemon:/,/private struct RateSample/p' "$root_dir/macos/TelevyBackupApp/TelevyBackupApp.swift")"

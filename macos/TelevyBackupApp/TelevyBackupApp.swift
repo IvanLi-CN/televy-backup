@@ -278,6 +278,15 @@ final class AppModel {
     private var snapshotAccessRegistrationWaiters: [((Bool, String?) -> Void)] = []
     private var daemonIpcRetryWork: DispatchWorkItem? = nil
     private var lastDaemonStartAttemptAt: Date? = nil
+    // Daemon startup and IPC readiness are blocking subprocess/socket work. UI entry points that
+    // must appear immediately (the status popover) hand it to this serial queue instead of waiting
+    // on the main thread.
+    private let runtimeRecoveryQueue = DispatchQueue(label: "televybackup.gui.runtime-recovery", qos: .utility)
+    private let daemonRuntimeLock = NSLock()
+    private var popoverRuntimeRecoveryInFlight = false
+    private var popoverRuntimeRecoveredAt: Date? = nil
+    private var daemonSpawnInFlight = false
+    private var daemonRuntimeShutdownInProgress = false
     private var lastRateSampleByTargetId: [String: RateSample] = [:]
     private var didRecoverSnapshotBrowseSessions = false
     private var snapshotBrowseRecoveryInFlight = false
@@ -982,7 +991,10 @@ final class AppModel {
     }
 
     func restoreRuntimeResourcesAfterFailedDaemonShutdown() {
-        lastDaemonStartAttemptAt = nil
+        withDaemonRuntimeLock {
+            daemonRuntimeShutdownInProgress = false
+            lastDaemonStartAttemptAt = nil
+        }
         invalidateSnapshotBrowseRecovery()
         startStatusStaleTimer()
         ensureDaemonRunning()
@@ -990,7 +1002,7 @@ final class AppModel {
     }
 
     func refreshRuntimeAfterSnapshotAccessRegistration() {
-        lastDaemonStartAttemptAt = nil
+        withDaemonRuntimeLock { lastDaemonStartAttemptAt = nil }
         invalidateSnapshotBrowseRecovery()
         ensureDaemonRunning()
         recoverSnapshotBrowseSessionsIfNeeded()
@@ -998,6 +1010,11 @@ final class AppModel {
     }
 
     func stopRuntimeResources(fullyStopDaemon: Bool) -> String? {
+        // A queued recovery must not re-enable or restart the daemon once teardown has begun.
+        withDaemonRuntimeLock {
+            daemonRuntimeShutdownInProgress = true
+            popoverRuntimeRecoveryInFlight = false
+        }
         statusStreamReconnectWork?.cancel()
         statusStreamReconnectWork = nil
         daemonIpcRetryWork?.cancel()
@@ -1105,7 +1122,8 @@ final class AppModel {
             }
         }
 
-        if let task = daemonTask, task.isRunning {
+        let runningDaemonTask = withDaemonRuntimeLock { daemonTask }
+        if let task = runningDaemonTask, task.isRunning {
             task.terminate()
             let pid = task.processIdentifier
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
@@ -1113,7 +1131,7 @@ final class AppModel {
                 _ = kill(pid_t(pid), SIGKILL)
             }
         }
-        daemonTask = nil
+        withDaemonRuntimeLock { daemonTask = nil }
         stopLocalSnapshotAccessProcess()
         return nil
     }
@@ -1953,11 +1971,15 @@ final class AppModel {
             return
         }
         snapshotAccessRegistrationWaiters.append(completion)
-        guard !snapshotAccessRegistrationInFlight else { return }
-        snapshotAccessRegistrationInFlight = true
+        let shouldStart = withDaemonRuntimeLock { () -> Bool in
+            if snapshotAccessRegistrationInFlight { return false }
+            snapshotAccessRegistrationInFlight = true
+            return true
+        }
+        guard shouldStart else { return }
         performSnapshotAccessRegistration { [weak self] success, error in
             guard let self else { return }
-            self.snapshotAccessRegistrationInFlight = false
+            self.withDaemonRuntimeLock { self.snapshotAccessRegistrationInFlight = false }
             if success {
                 self.snapshotAccessRegistrationReady = true
             }
@@ -2818,14 +2840,59 @@ final class AppModel {
         t.activate()
     }
 
+    /// Entry point for UI that must appear immediately (the status popover). Daemon startup and IPC
+    /// readiness are blocking subprocess/socket work, so they run on the runtime-recovery queue;
+    /// the popover renders the snapshot it already has and refreshes once the daemon settles.
+    func recoverRuntimeFromPopover() {
+        let now = Date()
+        let shouldStart = withDaemonRuntimeLock { () -> Bool in
+            if daemonRuntimeShutdownInProgress { return false }
+            if popoverRuntimeRecoveryInFlight { return false }
+            if let last = popoverRuntimeRecoveredAt, now.timeIntervalSince(last) < 1.5 { return false }
+            popoverRuntimeRecoveryInFlight = true
+            return true
+        }
+        guard shouldStart else { return }
+
+        runtimeRecoveryQueue.async { [weak self] in
+            guard let self else { return }
+            self.ensureDaemonRunning()
+            DispatchQueue.main.async {
+                let shuttingDown = self.withDaemonRuntimeLock { () -> Bool in
+                    self.popoverRuntimeRecoveryInFlight = false
+                    if !self.daemonRuntimeShutdownInProgress {
+                        self.popoverRuntimeRecoveredAt = Date()
+                    }
+                    return self.daemonRuntimeShutdownInProgress
+                }
+                guard !shuttingDown else { return }
+                self.ensureStatusStreamRunning()
+                self.refresh()
+            }
+        }
+    }
+
+    private func withDaemonRuntimeLock<T>(_ body: () -> T) -> T {
+        daemonRuntimeLock.lock()
+        defer { daemonRuntimeLock.unlock() }
+        return body()
+    }
+
     @discardableResult
     func ensureDaemonRunning() -> Bool {
-        guard !snapshotAccessRegistrationInFlight else { return false }
+        let blocked = withDaemonRuntimeLock {
+            snapshotAccessRegistrationInFlight || daemonRuntimeShutdownInProgress
+        }
+        guard !blocked else { return false }
         let now = Date()
-        if let last = lastDaemonStartAttemptAt, now.timeIntervalSince(last) < 3 {
+        let startThrottled = withDaemonRuntimeLock { () -> Bool in
+            if let last = lastDaemonStartAttemptAt, now.timeIntervalSince(last) < 3 { return true }
+            lastDaemonStartAttemptAt = now
+            return false
+        }
+        if startThrottled {
             return waitForDaemonIpcReady(timeoutSeconds: 2.0)
         }
-        lastDaemonStartAttemptAt = now
 
         let preferBundled = preferBundledDaemonForCurrentEnvironment()
 
@@ -2833,6 +2900,8 @@ final class AppModel {
         // a system launchd service won't inherit our env vars and will likely bind a different
         // data dir, so skip it and spawn our bundled daemon instead.
         if !preferBundled {
+            // Teardown may have begun while this recovery was waiting for the lock or its caller.
+            if withDaemonRuntimeLock({ daemonRuntimeShutdownInProgress }) { return false }
             // The CLI owns product-managed service recovery so disabled/unloaded services are
             // re-enabled and bootstrapped before kickstart. Only fall through when no compatible
             // product service is installed; an installed service failure must stay visible.
@@ -2882,7 +2951,16 @@ final class AppModel {
             return false
         }
 
-        if daemonTask?.isRunning == true {
+        // Do not spawn a daemon after teardown has started.
+        if withDaemonRuntimeLock({ daemonRuntimeShutdownInProgress }) { return false }
+
+        let spawnReady = withDaemonRuntimeLock { () -> Bool in
+            if daemonTask?.isRunning == true { return true }
+            if daemonSpawnInFlight { return true }
+            daemonSpawnInFlight = true
+            return false
+        }
+        if spawnReady {
             return waitForDaemonIpcReady(timeoutSeconds: 2.0)
         }
 
@@ -2912,10 +2990,14 @@ final class AppModel {
 
         do {
             try task.run()
-            daemonTask = task
+            withDaemonRuntimeLock {
+                daemonTask = task
+                daemonSpawnInFlight = false
+            }
             appendStatusActivity("Daemon spawned (\(daemon))")
             return waitForDaemonIpcReady(timeoutSeconds: 2.0)
         } catch {
+            withDaemonRuntimeLock { daemonSpawnInFlight = false }
             appendLog("ERROR: failed to start daemon: \(error)")
             showToast("Failed to start daemon (see ui.log)", isError: true)
             return false
@@ -2933,7 +3015,10 @@ final class AppModel {
                 }
             }
             self.daemonIpcRetryWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.2, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
+                guard !work.isCancelled else { return }
+                self.runtimeRecoveryQueue.async(execute: work)
+            }
         }
     }
 
@@ -3275,6 +3360,10 @@ final class AppModel {
     }
 
     private func appendStatusActivity(_ text: String) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.appendStatusActivity(text) }
+            return
+        }
         let item = StatusActivityItem(at: Date(), text: text)
         statusActivity.append(item)
         if statusActivity.count > 200 {
@@ -5647,8 +5736,7 @@ struct OverviewView: View {
         .onAppear {
 #if !TELEVYBACKUP_TESTING
             if ProcessInfo.processInfo.environment["TELEVYBACKUP_UI_DEMO"] != "1" {
-                model.ensureDaemonRunning()
-                model.ensureStatusStreamRunning()
+                model.recoverRuntimeFromPopover()
             }
 #endif
             measuredTargetsContentHeight = 0
@@ -7197,9 +7285,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem?.button else { return }
         persistentWindowCoordinator?.noteStatusItemActivation()
         if ProcessInfo.processInfo.environment["TELEVYBACKUP_UI_DEMO"] != "1" {
-            ModelStore.shared.ensureDaemonRunning()
-            ModelStore.shared.ensureStatusStreamRunning()
-            ModelStore.shared.refresh()
+            // Never block the click on daemon startup or IPC readiness: the popover renders the
+            // snapshot it already has while recovery runs on a background queue.
+            ModelStore.shared.recoverRuntimeFromPopover()
         }
         NSApp.activate(ignoringOtherApps: true)
         appearanceOverride.apply(to: popover)
