@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 private let executable = "/Applications/TelevyBackup.app/Contents/Library/LoginItems/TelevyBackup Snapshot Access.app/Contents/MacOS/televybackup-snapshot-access"
 private let service = "gui/501/com.ivan.televybackup.snapshot-access"
@@ -100,6 +101,38 @@ private func check(
         try FileManager.default.createSymbolicLink(at: lockURL, withDestinationURL: target)
         check(initial: job(42), expectedFailure: true)
         try SnapshotAccessRestartStatus(serviceReachable: true, activeLeases: 0, pendingCleanup: 0).requireIdle()
+        // launchd refuses a quarantined plist with EIO; staging must produce a clean file.
+        let quarantinedSource = fixtureRoot.appendingPathComponent("quarantined-agent.plist")
+        let stagedPlist = fixtureRoot.appendingPathComponent("staged/snapshot-access-agent.plist")
+        let plistBytes = Data("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>".utf8)
+        try plistBytes.write(to: quarantinedSource)
+        let quarantine = "0181;00000000;;00000000-0000-0000-0000-000000000000"
+        precondition(setxattr(
+            quarantinedSource.path, "com.apple.quarantine",
+            quarantine, strlen(quarantine), 0, 0
+        ) == 0, "test fixture quarantine attribute could not be set")
+        try SnapshotAccessLaunchAgent.stagePlist(source: quarantinedSource, destination: stagedPlist)
+        let stagedBytes = try Data(contentsOf: stagedPlist)
+        precondition(stagedBytes == plistBytes, "staged plist changed the agent definition")
+        precondition(
+            getxattr(stagedPlist.path, "com.apple.quarantine", nil, 0, 0, 0) == -1 && errno == ENOATTR,
+            "staged plist inherited quarantine and launchd would reject it"
+        )
+        // Re-registration must replace a previously quarantined staged file.
+        precondition(setxattr(
+            stagedPlist.path, "com.apple.quarantine",
+            quarantine, strlen(quarantine), 0, 0
+        ) == 0)
+        try SnapshotAccessLaunchAgent.stagePlist(source: quarantinedSource, destination: stagedPlist)
+        precondition(
+            getxattr(stagedPlist.path, "com.apple.quarantine", nil, 0, 0, 0) == -1 && errno == ENOATTR,
+            "staged plist replacement retained quarantine and launchd would reject it"
+        )
+        let stagedAttributes = try FileManager.default.attributesOfItem(atPath: stagedPlist.path)
+        precondition(
+            (stagedAttributes[.posixPermissions] as? NSNumber)?.intValue == 0o644,
+            "staged plist is not readable by launchd"
+        )
         print("OK: SnapshotAccessLaunchAgentTests")
     }
 }

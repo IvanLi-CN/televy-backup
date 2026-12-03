@@ -25,6 +25,21 @@ enum SnapshotAccessLaunchAgent {
         FileManager.default.temporaryDirectory.appendingPathComponent("televybackup-snapshot-access-registration.lock")
     }
 
+    /// launchd rejects a LaunchAgent plist carrying `com.apple.quarantine` with
+    /// "Bootstrap failed: 5: Input/output error". Release bundles retain download
+    /// quarantine, so stage the plist as a fresh file with clean metadata.
+    static func stagePlist(source: URL, destination: URL) throws {
+        let contents = try Data(contentsOf: source)
+        try FileManager.default.createDirectory(
+            at: destination.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try contents.write(to: destination, options: .atomic)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o644], ofItemAtPath: destination.path
+        )
+    }
+
     struct CommandResult {
         let status: Int32
         let output: String
