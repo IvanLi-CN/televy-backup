@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
 cask "televybackup" do
-  version "0.9.11"
-  sha256 "fdf009e32b6e30e51661b030bd82cd82dbea08883f7ec0dca2e1cb8c13a57bff"
+  version "0.9.13"
+  sha256 "b1ff91d8352b34b262239c933c11d0293b81968f399277277131f6584a8e2975"
 
   url "https://github.com/IvanLi-CN/televy-backup/releases/download/v#{version}/TelevyBackup-#{version}.dmg"
   name "TelevyBackup"
