@@ -1,5 +1,11 @@
 # TelevyBackup
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/design/social/out/televybackup-social-dark-en.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/design/social/out/televybackup-social-light-en.png">
+  <img src="docs/design/social/out/televybackup-social-light-en.png" alt="TelevyBackup — Encrypted, deduplicated backup to Telegram" width="1280">
+</picture>
+
 macOS desktop backup app + Rust backend (work in progress).
 
 ## Prerequisites
